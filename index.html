@@ -151,7 +151,7 @@ footer{text-align:center;font-size:10px;letter-spacing:.2em;text-transform:upper
   </div>
 
   <section class="card">
-    <div class="sh"><div class="row" style="flex-wrap:nowrap"><span class="badge">01</span><h2>Inbox usage</h2></div><div class="meter" style="margin:0"><span id="hPct">99%</span> <span style="color:#334155">|</span> <span id="hGb">14.85 GB</span></div></div>
+    <div class="sh"><div class="row" style="flex-wrap:nowrap"><span class="badge">01</span><h2>Inbox usage</h2></div><div class="row" style="flex-wrap:nowrap"><button class="sbtn" onclick="refreshAll()">↻ Refresh</button><div class="meter" style="margin:0"><span id="hPct">99%</span> <span style="color:#334155">|</span> <span id="hGb">14.85 GB</span></div></div></div>
     <div class="inner"><div id="dash" style="display:flex;flex-direction:column;gap:10px"></div></div>
   </section>
 
@@ -210,7 +210,7 @@ const $=id=>document.getElementById(id);
 const API='https://gmail.googleapis.com/gmail/v1/users/me',SCOPE='https://mail.google.com/',DRIVE='https://www.googleapis.com/auth/drive.metadata.readonly',KEY='izx_client_id';
 const DEFAULT_CLIENT_ID=''; // optional: paste your Client ID here
 const GB=1073741824,MB=1048576,QUOTA=15*GB,BASE=4.2*GB;
-const S={gone:new Set(),ids:[],idsQ:'',idsDone:false,counting:false,sample:[],count:0,trashCount:0,job:null,senders:new Map(),sid:0,quota:null,quotaErr:'',hasDrive:false,scanning:false,mode:'demo',tab:'scanner',token:null,email:'',total:0,tc:null,inbox:[],trash:{demo:[],live:[]},log:{demo:[],live:[]},freed:{demo:0,live:0},msgs:[],sel:new Set(),more:false,scanId:0,busy:false,wStep:0};
+const S={szS:0,szN:0,trashBytes:0,trashSess:0,pend:null,gone:new Set(),ids:[],idsQ:'',idsDone:false,counting:false,sample:[],count:0,trashCount:0,job:null,senders:new Map(),sid:0,quota:null,quotaErr:'',hasDrive:false,scanning:false,mode:'demo',tab:'scanner',token:null,email:'',total:0,tc:null,inbox:[],trash:{demo:[],live:[]},log:{demo:[],live:[]},freed:{demo:0,live:0},msgs:[],sel:new Set(),more:false,scanId:0,busy:false,wStep:0};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=b=>b>=GB?(b/GB).toFixed(2)+' GB':b>=MB?(b/MB).toFixed(1)+' MB':Math.max(0,Math.round(b/1024))+' KB';
 const store={get:k=>{try{return localStorage.getItem(k)||''}catch{return''}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
@@ -257,20 +257,22 @@ $('presets').innerHTML=PRESETS.map(p=>`<button class="pc" id="pr-${p[0]}" style=
 function preset(k){const p=PRESETS.find(x=>x[0]===k);document.querySelectorAll('.pc').forEach(c=>c.classList.toggle('on',c.id==='pr-'+k));$('q').value=p[3];$('age').value=/older_than:6m/.test(p[3])?'older_than:6m':'';$('unr').checked=/is:unread/.test(p[3]);$('prot').checked=true;scan()}
 function ctl(){let q=$('q').value.replace(/(^|\s)(older_than:\S+|is:unread|-is:starred)(?=\s|$)/g,' ').replace(/\s+/g,' ').trim();
   if($('age').value)q+=' '+$('age').value;if($('unr').checked)q+=' is:unread';if($('prot').checked)q+=' -is:starred';
-  $('q').value=q.trim();document.querySelectorAll('.pc').forEach(c=>c.classList.remove('on'));scan()}
+  $('q').value=q.trim();document.querySelectorAll('.pc').forEach(c=>c.classList.remove('on'));clearTimeout(S.dt);S.dt=setTimeout(scan,700)}
 
 /* ---------- Gmail API ---------- */
 const CACHE=new Map(),LIMIT=200,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function wait(msg,d){S.cool=Math.max(S.cool||0,Date.now()+d*1000);for(let t=d;t>0;t--){status(`${msg} — RETRYING IN ${t}s`);await sleep(1000)}}
 async function gf(url,opt={},attempt=0){
   if(!S.token)throw new Error('Not connected to Gmail.');
-  const r=await fetch(url,{...opt,headers:{Authorization:'Bearer '+S.token,'Content-Type':'application/json',...(opt.headers||{})}});
-  if(r.status===401){S.token=null;paintMode();throw new Error('Your Google session expired — reconnect to continue.')}
+  let r;try{r=await fetch(url,{...opt,headers:{Authorization:'Bearer '+S.token,'Content-Type':'application/json',...(opt.headers||{})}})}
+  catch(e){if(attempt<5){await wait('NETWORK HICCUP',[2,4,8,15,30][attempt]);return gf(url,opt,attempt+1)}throw new Error('Network problem — check your connection, then run it again.')}
+  if(r.status===401){S.token=null;paintMode();throw new Error('Your Google session expired — reconnect, then run it again to continue.')}
   if(r.status===204)return{};
   if(r.ok)return r.json();
   let m='Gmail error '+r.status;try{m=(await r.json()).error.message||m}catch{}
-  if(r.status===429||(r.status===403&&/rate|quota/i.test(m))){
-    if(attempt<4){const d=[6,15,30,50][attempt];for(let t=d;t>0;t--){status(`GOOGLE RATE LIMIT — RETRYING IN ${t}s`);await sleep(1000)}return gf(url,opt,attempt+1)}
-    throw new Error('Google’s per-minute limit is still active. Wait about a minute, then press Scan again.')}
+  if(r.status===429||r.status>=500||(r.status===403&&/rate|quota/i.test(m))){
+    if(attempt<6){await wait('GOOGLE RATE LIMIT',[5,10,20,30,45,60][attempt]);return gf(url,opt,attempt+1)}
+    throw new Error('Google’s rate limit didn’t clear. Wait a minute and run it again — it continues where it left off.')}
   if(/Drive API/i.test(m)&&/has not been used|is disabled/i.test(m))m='The Google Drive API isn’t enabled yet (it’s only used to read your storage total) — see guide step 3.';else if(/has not been used|is disabled|accessNotConfigured/i.test(m))m='The Gmail API isn’t enabled for your project yet — open the connect guide, step 3, and click Enable.';
   throw new Error(m)}
 function norm(raw){const H=(raw.payload&&raw.payload.headers)||[],g=n=>(H.find(h=>h.name.toLowerCase()===n)||{}).value||'';
@@ -295,20 +297,26 @@ const chunk=(a,n)=>{const o=[];for(let i=0;i<a.length;i+=n)o.push(a.slice(i,i+n)
 const mod1=(ids,add,rem)=>gf(API+'/messages/batchModify',{method:'POST',body:JSON.stringify({ids,addLabelIds:add,removeLabelIds:rem})});
 const del1=ids=>gf(API+'/messages/batchDelete',{method:'POST',body:JSON.stringify({ids})});
 async function listAll(params,onP,stop){const ids=[];let tok='';do{const r=await gf(`${API}/messages?maxResults=500&${params}${tok?'&pageToken='+tok:''}`);for(const x of r.messages||[])ids.push(x.id);tok=r.nextPageToken||'';onP&&onP(ids.length);if(stop&&stop())break}while(tok);return ids}
-async function runIds(ids,fn,l){const ch=chunk(ids,1000),ok=[];let i=0,err='';
-  const w=async()=>{while(i<ch.length&&!S.job.stop&&!err){const c=ch[i++];try{await fn(c);ok.push(...c);prog(ok.length,ids.length,l)}catch(e){err=e.message}}};
+async function runIds(ids,fn,l,base=0,total=ids.length){const ch=chunk(ids,1000),ok=[];let i=0,err='';
+  const w=async()=>{while(!S.job.stop&&!err){while(Date.now()<(S.cool||0)&&!S.job.stop)await sleep(300);if(S.job.stop||i>=ch.length)break;const c=ch[i++];try{await fn(c);for(const x of c)ok.push(x);prog(base+ok.length,total,l)}catch(e){err=e.message}}};
   await Promise.all([w(),w(),w(),w()]);return{ok,err}}
+async function sweep(listFn,fn,verb,first){const ok=[],okSet=new Set();let err='',pass=0,L=first;
+  try{while(!S.job.stop){L=(L||await listFn()).filter(i=>!okSet.has(i));if(!L.length)break;
+    const r=await runIds(L,fn,verb,ok.length,ok.length+L.length);for(const i of r.ok){okSet.add(i);ok.push(i)}L=null;
+    if(r.err){err=r.err;break}if(!r.ok.length||++pass>=100)break;status('CHECKING FOR LEFTOVERS…');await sleep(1500)}}catch(e){err=e.message}
+  return{ok,err}}
 function showJob(on,t){$('job').classList.toggle('hidden',!on);if(on){$('jobT').textContent=t||'WORKING…';$('jobB').style.width='0%'}renderRes()}
 function prog(d,t,l){$('jobT').textContent=`${l||'WORKING'} ${d.toLocaleString()} / ${t.toLocaleString()}`;$('jobB').style.width=Math.min(100,Math.round(d/Math.max(1,t)*100))+'%'}
 async function scan(){
   const q=$('q').value.trim(),id=++S.scanId;S.sample=[];S.count=0;S.ids=[];S.idsQ='';S.idsDone=false;S.counting=false;
   if(S.mode==='demo'){const l=filterDemo(S.inbox,q);S.count=l.length;S.sample=[...l].sort((a,b)=>b.size-a.size).slice(0,25);status(l.length+' MATCHES');return refresh()}
   if(!S.token){refresh();toast('Connect your Gmail first.','warning');return openWizard(0)}
+  if(S.job)return toast('Wait for the current cleanup to finish first.','warning');
   $('scanBtn').disabled=true;S.counting=true;status('COUNTING…');refresh();
   try{const ids=[];let tok='',first=true;
     do{const r=await gf(`${API}/messages?maxResults=500&q=${enc(q+EXC)}${tok?'&pageToken='+tok:''}`);if(id!==S.scanId)return;
       const refs=r.messages||[];for(const x of refs)ids.push(x.id);tok=r.nextPageToken||'';S.count=ids.length;
-      if(first){first=false;Promise.all(refs.slice(0,25).map(x=>gf(META(x.id)))).then(d=>{if(id===S.scanId){S.sample=d.map(norm);renderRes()}}).catch(()=>{})}
+      if(first){first=false;Promise.all(refs.slice(0,25).map(x=>gf(META(x.id)))).then(d=>{if(id===S.scanId){S.sample=d.map(norm);S.sample.forEach(m=>{S.szS+=m.size;S.szN++});renderRes()}}).catch(()=>{})}
       status(`COUNTING… ${ids.length.toLocaleString()}`);renderRes()}while(tok);
     S.ids=ids;S.idsQ=q;S.idsDone=true;S.counting=false;S.count=ids.length;status(ids.length.toLocaleString()+' MATCHES');refresh()
   }catch(e){if(id===S.scanId){S.counting=false;status('SCAN ERROR');toast(e.message,'error');renderRes()}}
@@ -319,7 +327,7 @@ function refresh(){renderRes();renderSenders();renderDash();renderLog()}
 function renderRes(){const n=S.count;$('resN').textContent=n.toLocaleString()+(S.counting?'+ …':' emails');$('resS').textContent=S.counting?'Still counting every match — you can act now, or wait for the exact total.':eta(n);$('trashBtn').disabled=$('delBtn').disabled=!n||!!S.job;
   $('tb').innerHTML=S.sample.length?S.sample.map(m=>`<tr style="cursor:default"><td class="cl"><b>${esc(m.name)}</b>${m.star?' <span style="color:var(--lime)">★</span>':''}<div class="sub cl">${esc(m.subject)}</div></td><td class="hide-s"><span class="cat c-${m.cat}">${CL[m.cat]}</span></td><td class="hide-s mono" style="font-size:11px;color:var(--dim);white-space:nowrap">${m.date}</td><td style="text-align:right"><span class="sz mono">${fmt(m.size)}</span></td></tr>`).join(''):`<tr><td colspan="4" class="mono" style="text-align:center;padding:30px;color:var(--dim)">${S.mode==='live'&&!S.token?'CONNECT GMAIL TO SCAN':n?'LOADING PREVIEW…':S.counting?'SEARCHING…':'NO EMAILS MATCH THIS SEARCH'}</td></tr>`}
 const senderQ=e=>`from:${e}${$('prot').checked?' -is:starred':''}`;
-function addSender(m){const k=m.email.toLowerCase();if(S.gone.has(k))return;if(!S.senders.has(k))S.senders.set(k,{name:m.name,email:m.email,n:0,tot:0,exact:false,ids:null});S.senders.get(k).n++}
+function addSender(m){const k=m.email.toLowerCase();if(S.gone.has(k))return;if(!S.senders.has(k))S.senders.set(k,{name:m.name,email:m.email,n:0,sz:0,tot:0,exact:false,ids:null});const e=S.senders.get(k);e.n++;e.sz+=m.size;S.szS+=m.size;S.szN++}
 async function findSenders(){
   const q=$('q').value.trim(),id=++S.sid,N0=+$('sn').value,stop=()=>id!==S.sid,st=t=>$('sStat').textContent=t;S.senders=new Map();S.gone=new Set();$('sBtn').disabled=true;renderSenders();
   if(S.mode==='demo'){for(const m of filterDemo(S.inbox,q))addSender(m);S.senders.forEach(e=>{e.tot=e.n;e.exact=true});renderSenders();$('sBtn').disabled=false;return st('')}
@@ -343,9 +351,9 @@ function renderDash(){const live=S.mode==='live';let p=0,a=0,u=0,tb=0;const cnt=
   if(live){const Q=S.quota;
     const head=`<div class="row"><span class="tag ${S.token?'ok':'warn'} mono">${S.token?'CONNECTED':'NOT CONNECTED'}</span><span class="mono" style="font-size:11px;color:var(--mu)">// ${esc(S.email||'NO ACCOUNT LINKED')}</span></div>`;
     const tiles=`<div class="stat"><div><em>Messages in mailbox</em><b>${S.total.toLocaleString()}</b></div><div><em>Matching search</em><b style="color:var(--lime)">${S.count.toLocaleString()}</b></div><div><em>In trash (pending)</em><b style="color:var(--cy)">${S.trashCount.toLocaleString()}</b></div><div><em>Emails cleaned</em><b style="color:var(--lime)">${S.freed.live.toLocaleString()}</b></div></div>`;let mid='';
-    if(Q&&Q.limit){const pct=Math.min(100,Math.round(Q.usage/Q.limit*100)),[cls,lbl]=qstat(pct),w=v=>(v/Q.limit*100).toFixed(1)+'%',rest=Math.max(0,Q.usage-Q.drive);
-      $('hPct').textContent=pct+'%';$('hGb').textContent=fmt(Q.usage);
-      mid=`<div class="row sb"><span class="tag ${cls} mono">${lbl}</span><div class="mono" style="font-size:13px"><b>${fmt(Q.usage)}</b><span style="color:var(--dim)"> / </span><span style="color:var(--mu)">${fmt(Q.limit)}</span></div></div><div class="pbar"><i style="width:${w(rest)};background:var(--lime);border-radius:9px 0 0 9px"></i><i style="width:${w(Q.drive)};background:var(--cy)"></i></div><div class="leg mono"><span style="--c:var(--lime)">GMAIL + PHOTOS + OTHER <b>${fmt(rest)}</b></span><span style="--c:var(--cy)">DRIVE <b>${fmt(Q.drive)}</b></span><span style="--c:#1E2D47">FREE <b>${fmt(Math.max(0,Q.limit-Q.usage))}</b></span></div><div class="mono" style="font-size:11px;color:var(--dim)">Same total as Gmail's storage meter. After emptying Trash it can take a few minutes to update.</div>`}
+    if(Q&&Q.limit){const pend=S.pend?Math.max(0,S.pend.proj-(S.pend.U0-Q.usage)):0;if(S.pend&&!pend)S.pend=null;const U=Math.max(0,Q.usage-pend),pct=Math.min(100,Math.round(U/Q.limit*100)),[cls,lbl]=qstat(pct),w=v=>(v/Q.limit*100).toFixed(1)+'%',rest=Math.max(0,U-Q.drive);
+      $('hPct').textContent=pct+'%';$('hGb').textContent=fmt(U);
+      mid=`<div class="row sb"><span class="tag ${cls} mono">${lbl}</span><div class="mono" style="font-size:13px"><b>${fmt(U)}</b><span style="color:var(--dim)"> / </span><span style="color:var(--mu)">${fmt(Q.limit)}</span></div></div><div class="pbar"><i style="width:${w(rest)};background:var(--lime);border-radius:9px 0 0 9px"></i><i style="width:${w(Q.drive)};background:var(--cy)"></i></div><div class="leg mono"><span style="--c:var(--lime)">GMAIL + PHOTOS + OTHER <b>${fmt(rest)}</b></span><span style="--c:var(--cy)">DRIVE <b>${fmt(Q.drive)}</b></span><span style="--c:#1E2D47">FREE <b>${fmt(Math.max(0,Q.limit-U))}</b></span></div><div class="mono" style="font-size:11px;color:var(--dim)">${pend?'<span style="color:var(--lime)">≈ '+fmt(pend)+' freed by your cleanup is already included here (estimate). Google’s own meter can take several minutes to catch up — this refreshes automatically.</span>':'Same total as Gmail’s storage meter (it can lag a few minutes behind deletions).'}</div>`}
     else{$('hPct').textContent=Q?fmt(Q.usage):'LIVE';$('hGb').textContent=S.token?S.total.toLocaleString()+' msgs':'—';if(S.token)mid=`<div class="note w">Couldn't read your real storage usage${S.quotaErr?': '+esc(S.quotaErr):'.'} Enable the Google Drive API and add its scope (connect guide, steps 3 and 5), then disconnect and reconnect.</div>`}
     $('dash').innerHTML=head+mid+tiles;return}
   const used=Math.min(QUOTA,BASE+p+a+u+tb),pct=Math.round(used/QUOTA*100),[cls,lbl]=qstat(pct);
@@ -361,37 +369,39 @@ function askBulk(q,label,count,perm,ids,key){
   const c=count.toLocaleString();
   confirmBox(perm?`Permanently delete ${c} emails?`:`Move ${c} emails to Trash?`,`<b>${label}</b><br>${perm?'These are deleted <b>forever</b> and can’t be recovered.':'You can undo this from the log at the bottom until you empty Trash.'}${/-is:starred/.test(q)?' Starred emails are kept.':''}<br><span style="color:var(--mu)">${eta(count)}</span>`,perm?'Delete forever':'Move to Trash',()=>bulk(q,label,perm,ids,key),true,perm?'DELETE':'')}
 async function bulk(q,label,perm,ids0,key){
-  S.job={stop:false};showJob(true,'STARTING…');let done=0,err='',ok=[],objs=[],ids=ids0||(S.idsDone&&S.idsQ===q?S.ids:null);
-  try{
-    if(S.mode==='demo'){objs=filterDemo(S.inbox,q);const set=new Set(objs.map(m=>m.id));await sleep(600);S.inbox=S.inbox.filter(m=>!set.has(m.id));ok=[...set];if(perm)S.freed.demo+=objs.reduce((t,m)=>t+m.size,0);else S.trash.demo.push(...objs);prog(ok.length,ok.length)}
-    else{if(!ids)ids=await listAll(`q=${enc(q+EXC)}`,n=>status(`FINDING EMAILS… ${n.toLocaleString()}`),()=>S.job.stop);
-      if(ids.length&&!S.job.stop){const r=await runIds(ids,perm?del1:c=>mod1(c,['TRASH'],['INBOX']),perm?'DELETING':'TRASHING');ok=r.ok;err=r.err}}
-    done=ok.length}catch(e){err=e.message}
-  const stopped=S.job&&S.job.stop;S.job=null;showJob(false);
-  if(done){LG().unshift({id:'b'+Date.now(),time:new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}),count:done,label,ids:ok,objs,state:perm?'deleted':'trashed'});if(S.mode==='live')S.freed.live+=done}
-  toast(`${perm?'Deleted':'Moved to Trash:'} ${done.toLocaleString()} emails${err?' — stopped: '+err:stopped?' — stopped by you':''}.${(err||stopped)?' Run it again to continue where it left off.':!perm&&S.mode==='live'?' Scroll down to empty Trash and free the space.':''}`,err?'warning':'success');
+  S.scanId++;S.counting=false;S.sid++;$('sBtn').disabled=false;$('scanBtn').disabled=false;
+  S.job={stop:false};showJob(true,'STARTING…');let err='',ok=[],objs=[];const avg=avgFor(key),first=ids0||(S.idsDone&&S.idsQ===q?S.ids:null);
+  if(S.mode==='demo'){try{objs=filterDemo(S.inbox,q);const set=new Set(objs.map(m=>m.id));await sleep(600);S.inbox=S.inbox.filter(m=>!set.has(m.id));ok=[...set];if(perm)S.freed.demo+=objs.reduce((t,m)=>t+m.size,0);else S.trash.demo.push(...objs);prog(ok.length,ok.length)}catch(e){err=e.message}}
+  else{const r=await sweep(()=>listAll(`q=${enc(q+EXC)}`,n=>status(`FINDING EMAILS… ${n.toLocaleString()}`),()=>S.job.stop),perm?del1:c=>mod1(c,['TRASH'],['INBOX']),perm?'DELETING':'TRASHING',first);ok=r.ok;err=r.err}
+  const stopped=S.job&&S.job.stop,done=ok.length,bytes=Math.round(done*avg);S.job=null;showJob(false);
+  if(done){LG().unshift({id:'b'+Date.now(),time:new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}),count:done,bytes,label,ids:ok,objs,state:perm?'deleted':'trashed'});
+    if(S.mode==='live'){S.freed.live+=done;if(perm)addPend(bytes);else{S.trashBytes+=bytes;S.trashSess+=done}}}
+  toast(`${perm?'Deleted':'Moved to Trash:'} ${done.toLocaleString()} emails${err?' — stopped: '+err:stopped?' — stopped by you':'.'}${(err||stopped)?' Run it again to continue where it left off.':!perm&&S.mode==='live'?' Scroll down to empty Trash and free the space.':''}`,err?'warning':'success');
   if(key&&!err&&!stopped){S.senders.delete(key);S.gone.add(key)}
   if(S.mode==='demo'){await scan();return refresh()}
   const set=new Set(ok);S.ids=S.ids.filter(i=>!set.has(i));if(S.idsDone)S.count=S.ids.length;S.sample=S.sample.filter(m=>!set.has(m.id));
   S.senders.forEach((e,k)=>{if(e.ids){e.ids=e.ids.filter(i=>!set.has(i));e.tot=e.ids.length;if(!e.tot)S.senders.delete(k)}});
-  refresh();await refreshTrash();if(perm)refreshQuota()}
-async function refreshTrash(){if(S.mode!=='live'||!S.token)return;try{S.trashCount=(await gf(API+'/labels/TRASH')).messagesTotal||0}catch{}renderDash()}
+  refresh();await refreshTrash();if(perm){refreshQuota();pollQuota()}if(!S.idsDone)scan()}
+function addPend(b){const Q=S.quota;S.pend=S.pend?{U0:S.pend.U0,proj:S.pend.proj+b}:{U0:Q?Q.usage:0,proj:b};renderDash()}
+function pollQuota(){let n=0;clearInterval(S.poll);S.poll=setInterval(async()=>{if(!S.pend||++n>20||!S.token||S.job)return n>20||!S.pend?clearInterval(S.poll):0;await refreshQuota();await refreshTrash()},30000)}
+const avgFor=k=>{const e=k&&S.senders.get(k);if(e&&e.n)return e.sz/e.n;return S.szN?S.szS/S.szN:75000};
+async function refreshTrash(){if(S.mode!=='live'||!S.token)return;try{S.trashCount=(await gf(API+'/labels/TRASH')).messagesTotal||0;const pr=await gf(API+'/profile');if(pr.messagesTotal!=null)S.total=pr.messagesTotal}catch{}renderDash()}
+async function refreshAll(){if(S.mode==='live'&&S.token){await refreshTrash();await refreshQuota();toast('Refreshed from Google.','info')}else renderDash()}
 async function undo(id){const b=LG().find(x=>x.id===id);if(!b||b.state!=='trashed'||S.job)return;
   try{if(S.mode==='demo'){const set=new Set(b.ids);S.trash.demo=TR().filter(m=>!set.has(m.id));S.inbox.push(...b.objs)}
-    else{S.job={stop:false};showJob(true,'RESTORING…');const r=await runIds(b.ids,c=>mod1(c,['INBOX'],['TRASH']),'RESTORING');if(r.err)toast(r.err,'warning')}
+    else{S.job={stop:false};showJob(true,'RESTORING…');const u=await runIds(b.ids,c=>mod1(c,['INBOX'],['TRASH']),'RESTORING');if(u.err)toast(u.err,'warning');S.trashBytes=Math.max(0,S.trashBytes-(b.bytes||0));S.trashSess=Math.max(0,S.trashSess-b.count)}
     b.state='undone';toast(`Restored ${b.count.toLocaleString()} emails to Inbox.`,'info')}
   catch(e){toast(e.message,'error')}
   S.job=null;showJob(false);if(S.mode==='live')S.idsDone=false;await scan();refreshTrash()}
 function askEmpty(){const n=S.mode==='live'?S.trashCount:TR().length;if(!n||S.job)return;
   confirmBox('Permanently empty Trash?',`This permanently deletes <b>all ${n.toLocaleString()} emails currently in your Trash</b> (including anything trashed before today) and frees the space. <b>This can’t be undone.</b><br><span style="color:var(--mu)">${eta(n)}</span>`,'Empty Trash forever',purge,true,'DELETE')}
-async function purge(){S.job={stop:false};showJob(true,'FINDING TRASH…');let done=0,err='';
-  try{if(S.mode==='demo'){done=TR().length;S.freed.demo+=TR().reduce((t,m)=>t+m.size,0);S.trash.demo=[]}
-    else{const ids=await listAll('labelIds=TRASH&includeSpamTrash=true',n=>status(`FINDING TRASH… ${n.toLocaleString()}`),()=>S.job.stop);
-      if(ids.length&&!S.job.stop){const r=await runIds(ids,del1,'DELETING');done=r.ok.length;err=r.err}}
-  }catch(e){err=e.message}
+async function purge(){S.scanId++;S.sid++;S.job={stop:false};showJob(true,'FINDING TRASH…');let done=0,err='';const n0=S.trashCount;
+  if(S.mode==='demo'){done=TR().length;S.freed.demo+=TR().reduce((t,m)=>t+m.size,0);S.trash.demo=[]}
+  else{const r=await sweep(()=>listAll('labelIds=TRASH&includeSpamTrash=true',n=>status(`FINDING TRASH… ${n.toLocaleString()}`),()=>S.job.stop),del1,'DELETING');done=r.ok.length;err=r.err;
+    if(done){const proj=(S.trashBytes+Math.max(0,n0-S.trashSess)*avgFor())*Math.min(1,done/Math.max(1,n0));addPend(proj);S.trashBytes=0;S.trashSess=0}}
   S.job=null;showJob(false);LG().forEach(x=>{if(x.state==='trashed')x.state='purged'});
-  toast(`Permanently deleted ${done.toLocaleString()} emails from Trash${err?' — stopped: '+err+'. Press again to continue.':'. Google may take a few minutes to update your usage.'}`,err?'warning':'success');
-  await refreshTrash();refresh();if(S.mode==='live')refreshQuota()}
+  toast(`Permanently deleted ${done.toLocaleString()} emails from Trash${err?' — stopped: '+err+' Press again to continue.':'.'}`,err?'warning':'success');
+  await refreshTrash();refresh();if(S.mode==='live'){refreshQuota();pollQuota()}}
 
 /* ---------- tabs / modes ---------- */
 function paintMode(){const live=S.mode==='live';$('mDemo').classList.toggle('on',!live);$('mLive').classList.toggle('on',live&&!!S.token);$('mLive').querySelector('.dot').style.background=S.token?'var(--lime)':'';

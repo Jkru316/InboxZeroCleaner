@@ -175,7 +175,7 @@ footer{text-align:center;font-size:10px;letter-spacing:.2em;text-transform:upper
       </div>
       <div id="prog" class="prog hidden"><div class="row sb mono" style="font-size:12px;color:var(--cy)"><span id="progT"></span><span id="progP"></span></div><div class="t"><i id="progB"></i></div></div>
       <div class="tw"><table><thead><tr><th style="width:36px"><input id="hAll" type="checkbox" style="accent-color:var(--lime)" onchange="selAll(this.checked)"></th><th>Sender &amp; subject</th><th class="hide-s">Type</th><th class="hide-s">Date</th><th style="text-align:right">Size</th></tr></thead><tbody id="tb"></tbody></table></div>
-      <div id="more" class="mono hidden" style="font-size:11px;color:var(--amb)">Showing the first 500 matches. Trash these, then scan again to load more.</div>
+      <div id="more" class="mono hidden" style="font-size:11px;color:var(--amb)">Showing the first 200 matches. Trash these, then scan again to load more.</div>
       <button id="trashBtn" class="go" onclick="trashSel()" disabled>Move selected to trash (0)</button>
     </div>
   </section>
@@ -203,10 +203,10 @@ footer{text-align:center;font-size:10px;letter-spacing:.2em;text-transform:upper
 
 <script>
 const $=id=>document.getElementById(id);
-const API='https://gmail.googleapis.com/gmail/v1/users/me',SCOPE='https://mail.google.com/',KEY='izx_client_id';
+const API='https://gmail.googleapis.com/gmail/v1/users/me',SCOPE='https://mail.google.com/',DRIVE='https://www.googleapis.com/auth/drive.metadata.readonly',KEY='izx_client_id';
 const DEFAULT_CLIENT_ID=''; // optional: paste your Client ID here
 const GB=1073741824,MB=1048576,QUOTA=15*GB,BASE=4.2*GB;
-const S={mode:'demo',tab:'scanner',token:null,email:'',total:0,tc:null,inbox:[],trash:{demo:[],live:[]},log:{demo:[],live:[]},freed:{demo:0,live:0},msgs:[],sel:new Set(),more:false,scanId:0,busy:false,wStep:0};
+const S={quota:null,quotaErr:'',hasDrive:false,scanning:false,mode:'demo',tab:'scanner',token:null,email:'',total:0,tc:null,inbox:[],trash:{demo:[],live:[]},log:{demo:[],live:[]},freed:{demo:0,live:0},msgs:[],sel:new Set(),more:false,scanId:0,busy:false,wStep:0};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=b=>b>=GB?(b/GB).toFixed(2)+' GB':b>=MB?(b/MB).toFixed(1)+' MB':Math.max(0,Math.round(b/1024))+' KB';
 const store={get:k=>{try{return localStorage.getItem(k)||''}catch{return''}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
@@ -257,14 +257,19 @@ function ctl(){let q=$('q').value.replace(/(^|\s)(older_than:\S+|is:unread|-is:s
   $('q').value=q.trim();document.querySelectorAll('.pc').forEach(c=>c.classList.remove('on'));scan()}
 
 /* ---------- Gmail API ---------- */
-async function gf(url,opt={},retry=2){
+const CACHE=new Map(),LIMIT=200,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function gf(url,opt={},attempt=0){
   if(!S.token)throw new Error('Not connected to Gmail.');
   const r=await fetch(url,{...opt,headers:{Authorization:'Bearer '+S.token,'Content-Type':'application/json',...(opt.headers||{})}});
   if(r.status===401){S.token=null;paintMode();throw new Error('Your Google session expired — reconnect to continue.')}
-  if((r.status===429||r.status===403)&&retry>0){await new Promise(x=>setTimeout(x,1200));return gf(url,opt,retry-1)}
-  if(!r.ok){let m='Gmail error '+r.status;try{m=(await r.json()).error.message||m}catch{}
-  if(/has not been used|is disabled|accessNotConfigured/i.test(m))m='The Gmail API isn’t enabled for your project yet — open the connect guide, step 3, and click Enable.';throw new Error(m)}
-  return r.status===204?{}:r.json()}
+  if(r.status===204)return{};
+  if(r.ok)return r.json();
+  let m='Gmail error '+r.status;try{m=(await r.json()).error.message||m}catch{}
+  if(r.status===429||(r.status===403&&/rate|quota/i.test(m))){
+    if(attempt<4){const d=[6,15,30,50][attempt];for(let t=d;t>0;t--){$('pill').textContent=`GOOGLE RATE LIMIT — RETRYING IN ${t}s`;await sleep(1000)}return gf(url,opt,attempt+1)}
+    throw new Error('Google’s per-minute limit is still active. Wait about a minute, then press Scan again.')}
+  if(/Drive API/i.test(m)&&/has not been used|is disabled/i.test(m))m='The Google Drive API isn’t enabled yet (it’s only used to read your storage total) — see guide step 3.';else if(/has not been used|is disabled|accessNotConfigured/i.test(m))m='The Gmail API isn’t enabled for your project yet — open the connect guide, step 3, and click Enable.';
+  throw new Error(m)}
 function norm(raw){const H=(raw.payload&&raw.payload.headers)||[],g=n=>(H.find(h=>h.name.toLowerCase()===n)||{}).value||'';
   const from=g('from')||'Unknown sender',ms=Number(raw.internalDate)||Date.parse(g('date'))||Date.now(),L=raw.labelIds||[];
   let name=from,email=from;const m=from.match(/^(.*?)\s*<([^>]+)>$/);if(m){email=m[2].trim();name=m[1].replace(/^"|"$/g,'').trim()||email}
@@ -272,19 +277,34 @@ function norm(raw){const H=(raw.payload&&raw.payload.headers)||[],g=n=>(H.find(h
   if((raw.sizeEstimate||0)>5*MB)cat='attachments';
   return{id:raw.id,name,email,subject:g('subject')||'(No subject)',cat,ms,date:fd(ms),size:raw.sizeEstimate||0,unread:L.includes('UNREAD'),star:L.includes('STARRED'),imp:L.includes('IMPORTANT'),inb:L.includes('INBOX')}}
 
+async function refreshQuota(){S.quotaErr='';
+  if(!S.hasDrive){S.quota=null;S.quotaErr='Storage permission wasn’t granted.'}
+  else try{const q=(await gf('https://www.googleapis.com/drive/v3/about?fields=storageQuota')).storageQuota||{};S.quota={limit:+q.limit||0,usage:+q.usage||0,drive:(+q.usageInDrive||0)+(+q.usageInDriveTrash||0)}}catch(e){S.quota=null;S.quotaErr=e.message}
+  renderDash()}
+const qstat=pct=>pct>=95?['crit','CRITICAL: '+pct+'% FULL']:pct>=80?['warn','WARNING: '+pct+'% FULL']:['ok','OPTIMAL: '+pct+'% USED'];
+
 /* ---------- scan ---------- */
 async function scan(){
   const q=$('q').value.trim(),id=++S.scanId;S.more=false;
-  if(S.mode==='demo'){S.msgs=filterDemo(S.inbox,q);S.sel=new Set(S.msgs.map(m=>m.id));$('pill').textContent='MATCHED: '+S.msgs.length;return refresh()}
-  if(!S.token){toast('Connect your Gmail first.','warning');return openWizard(S.wStep)}
-  try{S.busy=true;$('scanBtn').disabled=true;$('pill').textContent='SEARCHING…';
-    const r=await gf(`${API}/messages?maxResults=500&q=${encodeURIComponent(q+' -in:sent -in:drafts')}`);
-    const refs=r.messages||[];S.more=!!r.nextPageToken;const out=[];
-    for(let i=0;i<refs.length;i+=20){if(id!==S.scanId)return;$('pill').textContent=`LOADING ${Math.min(i+20,refs.length)}/${refs.length}…`;
-      const d=await Promise.all(refs.slice(i,i+20).map(x=>gf(`${API}/messages/${x.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`)));out.push(...d.map(norm))}
-    if(id!==S.scanId)return;S.msgs=out;S.sel=new Set(out.filter(m=>!m.star).map(m=>m.id));$('pill').textContent=out.length?`LOADED: ${out.length}`:'0 MATCHES';refresh()
-  }catch(e){$('pill').textContent='SCAN ERROR';toast(e.message,'error')}
-  finally{S.busy=false;$('scanBtn').disabled=false}}
+  if(S.mode==='demo'){S.scanning=false;S.msgs=filterDemo(S.inbox,q);S.sel=new Set(S.msgs.map(m=>m.id));$('pill').textContent='MATCHED: '+S.msgs.length;return refresh()}
+  if(!S.token){toast('Connect your Gmail first.','warning');return openWizard(0)}
+  S.scanning=true;$('scanBtn').disabled=true;$('pill').textContent='SEARCHING…';let failed='';
+  try{
+    const r=await gf(`${API}/messages?maxResults=${LIMIT}&q=${encodeURIComponent(q+' -in:sent -in:drafts')}`);
+    if(id!==S.scanId)return;
+    const refs=r.messages||[];S.more=!!r.nextPageToken;const todo=refs.filter(x=>!CACHE.has(x.id));
+    for(let i=0;i<todo.length;i+=10){
+      if(id!==S.scanId)return;
+      $('pill').textContent=`LOADING ${Math.min(i+10,todo.length)}/${todo.length}…`;
+      try{const d=await Promise.all(todo.slice(i,i+10).map(x=>gf(`${API}/messages/${x.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`)));d.forEach(x=>CACHE.set(x.id,norm(x)))}catch(e){failed=e.message;break}
+      await sleep(450)}
+    if(id!==S.scanId)return;
+    const out=refs.map(x=>CACHE.get(x.id)).filter(Boolean);
+    S.msgs=out;S.sel=new Set(out.filter(m=>!m.star).map(m=>m.id));
+    $('pill').textContent=failed?`PARTIAL: ${out.length}/${refs.length}`:out.length?`LOADED: ${out.length}`:'0 MATCHES';
+    refresh();if(failed)toast(`Loaded ${out.length} of ${refs.length} emails. ${failed}`,'warning')
+  }catch(e){if(id===S.scanId){$('pill').textContent='SCAN ERROR';toast(e.message,'error')}}
+  finally{if(id===S.scanId){S.scanning=false;$('scanBtn').disabled=false}}}
 
 /* ---------- rendering ---------- */
 function refresh(){renderTable();renderSenders();renderDash();renderLog()}
@@ -301,7 +321,7 @@ function selAll(on){for(const m of visible())on?S.sel.add(m.id):S.sel.delete(m.i
 function groups(){const g=new Map();for(const m of S.msgs){const k=m.email.toLowerCase();if(!g.has(k))g.set(k,{name:m.name,email:m.email,n:0,b:0,ids:[],s:m.subject});const e=g.get(k);e.n++;e.b+=m.size;e.ids.push(m.id)}return[...g.values()].sort((a,b)=>b.b-a.b)}
 function renderSenders(){const g=groups();$('sCount').textContent=g.length+' SENDERS';const mx=g[0]?g[0].b||1:1;
   $('sg').innerHTML=g.length?g.map(s=>`<div class="sc"><div class="row sb" style="flex-wrap:nowrap;align-items:flex-start"><div style="min-width:0"><div class="cl" style="font-weight:600;font-size:13px;max-width:170px">${esc(s.name)}</div><div class="mono cl" style="font-size:10px;color:var(--dim);max-width:170px">${esc(s.email)}</div></div><div class="mono" style="text-align:right"><b style="color:var(--lime);font-size:13px">${fmt(s.b)}</b><div style="font-size:10px;color:var(--mu)">${s.n} MSGS</div></div></div><div class="t"><i style="width:${Math.max(6,Math.round(s.b/mx*100))}%"></i></div><div class="row sb" style="flex-wrap:nowrap"><span class="cl" style="font-size:11px;color:var(--dim);max-width:150px">"${esc(s.s)}"</span><button class="sbtn" style="color:#FDA4AF;border-color:rgba(244,63,94,.35)" data-e="${esc(s.email)}">Trash all</button></div></div>`).join(''):'<div class="empty">NO SENDERS IN CURRENT SCAN</div>'}
-$('sg').addEventListener('click',e=>{const b=e.target.closest('button[data-e]');if(!b)return;const s=groups().find(x=>x.email===b.dataset.e);if(!s)return;
+$('sg').addEventListener('click',e=>{const b=e.target.closest('button[data-e]');if(!b)return;const s=groups().find(x=>x.email===b.dataset.e);if(!s)return toast('That sender is no longer in the scan — scan again.','warning');
   confirmBox(`Trash all from ${esc(s.name)}?`,`This moves <b>${s.n} emails</b> (${fmt(s.b)}) to Trash. You can undo it from the “Trash &amp; free space” section at the bottom.`,'Move to trash',()=>{S.sel=new Set(s.ids);trashSel(true)})});
 
 function renderDash(){const live=S.mode==='live';let p=0,a=0,u=0,o=0,tb=0;
@@ -309,9 +329,16 @@ function renderDash(){const live=S.mode==='live';let p=0,a=0,u=0,o=0,tb=0;
   else for(const m of S.inbox){if(m.cat==='promotions')p+=m.size;else if(m.cat==='attachments')a+=m.size;else u+=m.size}
   for(const m of TR())tb+=m.size;const cnt=TR().length;
   $('tBadge').textContent=cnt+' IN TRASH';$('tSum').textContent=`${cnt} message${cnt===1?'':'s'} (${fmt(tb)})`;$('emptyBtn').disabled=!cnt;
-  if(live){const mt=S.msgs.reduce((s,m)=>s+m.size,0);
-    $('hPct').textContent=S.token?'LIVE':'OFFLINE';$('hGb').textContent=S.token?(S.total.toLocaleString()+' msgs'):'—';
-    $('dash').innerHTML=`<div class="row"><span class="tag ${S.token?'ok':'warn'} mono">${S.token?'CONNECTED':'NOT CONNECTED'}</span><span class="mono" style="font-size:11px;color:var(--mu)">// ${esc(S.email||'NO ACCOUNT LINKED')}</span></div><div class="stat"><div><em>Mailbox total</em><b>${S.total.toLocaleString()}</b></div><div><em>Matched size</em><b style="color:var(--lime)">${fmt(mt)}</b></div><div><em>In trash (pending)</em><b style="color:var(--cy)">${fmt(tb)}</b></div><div><em>Space freed</em><b style="color:var(--lime)">${fmt(S.freed.live)}</b></div></div>`;return}
+  if(live){const mt=S.msgs.reduce((s,m)=>s+m.size,0),Q=S.quota;
+    const head=`<div class="row"><span class="tag ${S.token?'ok':'warn'} mono">${S.token?'CONNECTED':'NOT CONNECTED'}</span><span class="mono" style="font-size:11px;color:var(--mu)">// ${esc(S.email||'NO ACCOUNT LINKED')}</span></div>`;
+    const tiles=`<div class="stat"><div><em>Messages in mailbox</em><b>${S.total.toLocaleString()}</b></div><div><em>Matched size</em><b style="color:var(--lime)">${fmt(mt)}</b></div><div><em>In trash (pending)</em><b style="color:var(--cy)">${fmt(tb)}</b></div><div><em>Space freed</em><b style="color:var(--lime)">${fmt(S.freed.live)}</b></div></div>`;
+    let mid='';
+    if(Q&&Q.limit){const pct=Math.min(100,Math.round(Q.usage/Q.limit*100)),[cls,lbl]=qstat(pct),w=v=>(v/Q.limit*100).toFixed(1)+'%',rest=Math.max(0,Q.usage-Q.drive);
+      $('hPct').textContent=pct+'%';$('hGb').textContent=fmt(Q.usage);
+      mid=`<div class="row sb"><span class="tag ${cls} mono">${lbl}</span><div class="mono" style="font-size:13px"><b>${fmt(Q.usage)}</b><span style="color:var(--dim)"> / </span><span style="color:var(--mu)">${fmt(Q.limit)}</span></div></div><div class="pbar"><i style="width:${w(rest)};background:var(--lime);border-radius:9px 0 0 9px"></i><i style="width:${w(Q.drive)};background:var(--cy)"></i></div><div class="leg mono"><span style="--c:var(--lime)">GMAIL + PHOTOS + OTHER <b>${fmt(rest)}</b></span><span style="--c:var(--cy)">DRIVE <b>${fmt(Q.drive)}</b></span><span style="--c:#1E2D47">FREE <b>${fmt(Math.max(0,Q.limit-Q.usage))}</b></span></div><div class="mono" style="font-size:11px;color:var(--dim)">Same total as Gmail's storage meter (shared across Gmail, Drive and Photos). After emptying trash it can take a few minutes to update.</div>`}
+    else{$('hPct').textContent=Q?fmt(Q.usage):'LIVE';$('hGb').textContent=S.token?S.total.toLocaleString()+' msgs':'—';
+      if(S.token)mid=`<div class="note w">Couldn't read your real storage usage${S.quotaErr?': '+esc(S.quotaErr):'.'} Enable the Google Drive API and add its scope (connect guide, steps 3 and 5), then disconnect and reconnect.</div>`}
+    $('dash').innerHTML=head+mid+tiles;return}
   const used=Math.min(QUOTA,BASE+p+a+u+tb),pct=Math.round(used/QUOTA*100),cls=pct>=95?'crit':pct>=80?'warn':'ok',lbl=pct>=95?'CRITICAL: '+pct+'% FULL':pct>=80?'WARNING: '+pct+'% FULL':'OPTIMAL: '+pct+'% USED';
   $('hPct').textContent=pct+'%';$('hGb').textContent=fmt(used);const w=v=>(v/QUOTA*100).toFixed(1)+'%';
   $('dash').innerHTML=`<div class="row sb"><span class="tag ${cls} mono">${lbl}</span><div class="mono" style="font-size:13px"><b>${fmt(used)}</b><span style="color:var(--dim)"> / </span><span style="color:var(--mu)">15.00 GB</span><span style="color:var(--lime);margin-left:8px;font-size:12px">(+${fmt(S.freed.demo)} freed)</span></div></div><div class="pbar"><i style="width:${w(BASE)};background:#475569;border-radius:9px 0 0 9px"></i><i style="width:${w(p+tb)};background:var(--lime)"></i><i style="width:${w(a)};background:var(--cy)"></i><i style="width:${w(u)};background:var(--vio)"></i></div><div class="leg mono"><span style="--c:var(--lime)">PROMO <b>${fmt(p+tb)}</b></span><span style="--c:var(--cy)">ATTACH <b>${fmt(a)}</b></span><span style="--c:var(--vio)">UPDATES <b>${fmt(u)}</b></span><span style="--c:#475569">CORE <b>${fmt(BASE)}</b></span></div>`}
@@ -324,11 +351,11 @@ $('log').addEventListener('click',e=>{const b=e.target.closest('[data-u]');if(b)
 function progress(t,p){$('prog').classList.remove('hidden');$('progT').textContent=t;$('progP').textContent=p+'%';$('progB').style.width=p+'%'}
 const chunk=(a,n)=>{const o=[];for(let i=0;i<a.length;i+=n)o.push(a.slice(i,i+n));return o};
 async function modify(ids,add,rem){for(const c of chunk(ids,1000))await gf(API+'/messages/batchModify',{method:'POST',body:JSON.stringify({ids:c,addLabelIds:add,removeLabelIds:rem})})}
-async function trashSel(){const items=S.msgs.filter(m=>S.sel.has(m.id));if(!items.length||S.busy)return;
+async function trashSel(){const items=S.msgs.filter(m=>S.sel.has(m.id));if(!items.length)return toast('Nothing selected to trash.','warning');if(S.scanning)return toast('Still loading your emails — wait for the scan to finish, then try again.','warning');if(S.busy)return toast('Another cleanup is running — one moment.','warning');
   const bytes=items.reduce((s,m)=>s+m.size,0);S.busy=true;$('trashBtn').disabled=true;progress(`MOVING ${items.length} EMAILS TO TRASH…`,15);
   try{if(S.mode==='demo'){await new Promise(r=>setTimeout(r,300));const ids=new Set(items.map(m=>m.id));S.inbox=S.inbox.filter(m=>!ids.has(m.id))}
     else{for(let i=0;i<items.length;i+=1000){const c=items.slice(i,i+1000);await modify(c.map(m=>m.id),['TRASH'],['INBOX']);progress(`MOVING ${items.length} EMAILS TO TRASH…`,Math.round((i+c.length)/items.length*100))}}
-    progress('DONE',100);TR().push(...items);const ids=new Set(items.map(m=>m.id));S.msgs=S.msgs.filter(m=>!ids.has(m.id));S.sel.clear();
+    progress('DONE',100);items.forEach(m=>CACHE.delete(m.id));TR().push(...items);const ids=new Set(items.map(m=>m.id));S.msgs=S.msgs.filter(m=>!ids.has(m.id));S.sel.clear();
     LG().unshift({id:'b'+Date.now(),time:new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}),items,bytes,q:$('q').value.trim(),state:'trashed'});
     refresh();toast(`Moved ${items.length} emails (${fmt(bytes)}) to Trash. Scroll down to “Trash & free space” to empty it.`,'success')}
   catch(e){toast(e.message,'error')}
@@ -336,12 +363,12 @@ async function trashSel(){const items=S.msgs.filter(m=>S.sel.has(m.id));if(!item
 async function undo(id){const b=LG().find(x=>x.id===id);if(!b||b.state!=='trashed')return;
   try{if(S.mode==='demo')S.inbox.push(...b.items);
     else{const inb=b.items.filter(m=>m.inb).map(m=>m.id),oth=b.items.filter(m=>!m.inb).map(m=>m.id);if(inb.length)await modify(inb,['INBOX'],['TRASH']);if(oth.length)await modify(oth,[],['TRASH'])}
-    const ids=new Set(b.items.map(m=>m.id));S.trash[S.mode]=TR().filter(m=>!ids.has(m.id));b.state='undone';toast(`Restored ${b.items.length} emails.`,'info');await scan()}
+    const ids=new Set(b.items.map(m=>m.id));b.items.forEach(m=>CACHE.delete(m.id));S.trash[S.mode]=TR().filter(m=>!ids.has(m.id));b.state='undone';toast(`Restored ${b.items.length} emails.`,'info');await scan()}
   catch(e){toast(e.message,'error')}}
 function askEmpty(){const t=TR();if(!t.length)return;const b=t.reduce((s,m)=>s+m.size,0);
   confirmBox('Permanently empty trash?',`This permanently deletes <b>${t.length} messages</b> that you moved to Trash in this session and frees about <b style="color:var(--lime)">${fmt(b)}</b>. <b>This cannot be undone.</b>`,'Purge & free space',async()=>{
     try{if(S.mode==='live')for(const c of chunk(t.map(m=>m.id),1000))await gf(API+'/messages/batchDelete',{method:'POST',body:JSON.stringify({ids:c})});
-      S.freed[S.mode]+=b;LG().forEach(x=>{if(x.state==='trashed')x.state='purged'});S.trash[S.mode]=[];refresh();toast(`Purged ${t.length} emails — freed ${fmt(b)}!`,'success')}
+      S.freed[S.mode]+=b;LG().forEach(x=>{if(x.state==='trashed')x.state='purged'});S.trash[S.mode]=[];refresh();toast(`Purged ${t.length} emails — freed ${fmt(b)}!`+(S.mode==='live'?' Google may take a few minutes to update your usage.':''),'success');if(S.mode==='live')await refreshQuota()}
     catch(e){toast(e.message,'error')}})}
 
 /* ---------- tabs / modes ---------- */
@@ -351,7 +378,7 @@ function paintMode(){const live=S.mode==='live';$('mDemo').classList.toggle('on'
   $('qHint').classList.toggle('hidden',!live);$('hAll').closest('table')}
 function setMode(m){if(m==='live'){if(!S.token)return openWizard(store.get(KEY)||DEFAULT_CLIENT_ID?WZ.length-1:0);S.mode='live'}else S.mode='demo';S.msgs=[];S.sel.clear();paintMode();if(S.mode==='live')scan();else scan()}
 function navClick(){if(S.token)confirmBox('Disconnect Gmail?','This revokes this app’s access to your Google account. You can reconnect any time.','Disconnect',disconnect,false);else openWizard(store.get(KEY)||DEFAULT_CLIENT_ID?WZ.length-1:0)}
-function disconnect(){try{google.accounts.oauth2.revoke(S.token)}catch{}S.token=null;S.email='';S.total=0;setMode('demo');toast('Disconnected. Back to Demo mode.','info')}
+function disconnect(){try{google.accounts.oauth2.revoke(S.token)}catch{}S.token=null;S.email='';S.total=0;S.quota=null;setMode('demo');toast('Disconnected. Back to Demo mode.','info')}
 function resetDemo(){S.inbox=genDemo();S.trash.demo=[];S.log.demo=[];S.freed.demo=0;preset('promotions_all');toast('Demo inbox reset to 99% full.','info')}
 
 /* ---------- connect wizard ---------- */
@@ -363,11 +390,11 @@ const SEE=t=>`<div class="note i"><b>✓ You should see:</b> ${t}</div>`;
 const WZ=[
  ['Before you start','Overview — about 10 minutes, one time only',()=>{const ok=originOk(),gh=/\.github\.io$/.test(location.hostname);return`<p>To read and clean <i>your</i> Gmail, you create a small <b>free, private app</b> in Google Cloud and give this page its key (a “Client ID”). Only you can use it. Nothing is stored on anyone's server.</p><div class="note i"><b>You'll need:</b> the Gmail account to clean, and about 10 minutes. Keep Google's pages open in another tab and come back here for each step.</div><p><b>Your app's address</b> (Google calls this the <i>origin</i>) — you'll paste it into Google in step 6:</p><div class="code"><span>${esc(location.protocol==='file:'?'file:// (not allowed)':location.origin)}</span><span class="tag ${ok?'ok':'crit'} mono">${ok?'✓ WORKS':'✗ FIX FIRST'}</span></div>${ok?(gh?'<div class="note w"><b>GitHub Pages detected.</b> The origin is only <span class="mono">'+esc(location.origin)+'</span> — never add your repo name or a path. Use exactly that.</div>':''):location.protocol==='file:'?`<div class="note e"><b>You opened this as a local file.</b> Google blocks sign-in from <span class="mono">file://</span>. Either open the GitHub Pages / https address of this page, or run it locally: open a terminal in this file's folder, run <span class="mono">python3 -m http.server 8000</span>, then visit <span class="mono">http://localhost:8000</span>.</div>`:`<div class="note e">Google only allows <span class="mono">https://</span> addresses (or <span class="mono">http://localhost</span>). Host this page on GitHub Pages or another https host.</div>`}`}],
  ['Create a Google Cloud project','In Google Cloud',()=>`<ol class="l"><li>Open ${A('https://console.cloud.google.com/projectcreate','Create a new project')} and sign in with the Gmail account you want to clean. Accept the terms if asked.</li><li><b>Project name:</b> type <b>Inbox Zero</b>. Leave Organization / Location as they are.</li><li>Click <b>Create</b>, wait a few seconds, then make sure <b>Inbox Zero</b> is the project shown in the picker at the top-left (click the notification bell → <b>Select project</b> if it isn't).</li></ol>${SEE('“Inbox Zero” in the top-left project picker.')}`],
- ['Turn on the Gmail API','In Google Cloud',()=>`<ol class="l"><li>Open the ${A('https://console.cloud.google.com/apis/library/gmail.googleapis.com','Gmail API page')}. Confirm the top-left picker still says <b>Inbox Zero</b>.</li><li>Click the blue <b>Enable</b> button and wait for the page to load.</li></ol>${SEE('a dashboard titled “Gmail API” with a green check or an “API Enabled” label. If you see <b>Manage</b> instead of Enable, it’s already on.')}`],
+ ['Turn on the Gmail and Drive APIs','In Google Cloud',()=>`<p>You'll enable two APIs. Gmail does the cleaning; Drive is used <b>read-only</b> just to read your real storage percentage (the same number Gmail shows).</p><ol class="l"><li>Open the ${A('https://console.cloud.google.com/apis/library/gmail.googleapis.com','Gmail API page')}. Confirm the top-left picker still says <b>Inbox Zero</b>. Click the blue <b>Enable</b> button.</li><li>Open the ${A('https://console.cloud.google.com/apis/library/drive.googleapis.com','Google Drive API page')} and click <b>Enable</b> there too.</li></ol>${SEE('“API Enabled” (or a <b>Manage</b> button) on both pages.')}`],
  ['Set up the consent screen','In Google Cloud',()=>`<ol class="l"><li>Open ${A('https://console.cloud.google.com/auth/overview','Google Auth Platform')} and click <b>Get started</b>.</li><li><b>1 · App information:</b> App name <b>Inbox Zero</b>. User support email: pick your Gmail. Click <b>Next</b>.</li><li><b>2 · Audience:</b> choose <b>External</b>. Click <b>Next</b>.</li><li><b>3 · Contact information:</b> type your Gmail address. Click <b>Next</b>.</li><li><b>4 · Finish:</b> tick “I agree to the Google API Services: User Data Policy”, click <b>Continue</b>, then <b>Create</b>.</li></ol>${SEE('the Auth Platform overview page with menu items like Branding, Audience, Clients and Data Access on the left.')}<div class="note w">Using a work/school Google Workspace account? Choose <b>Internal</b> only if you're allowed to; otherwise use a personal Gmail.</div>`],
- ['Add yourself as a test user','In Google Cloud — don’t skip',()=>`<ol class="l"><li>Open ${A('https://console.cloud.google.com/auth/audience','Audience')} (or click <b>Audience</b> in the left menu).</li><li>Publishing status must say <b>Testing</b>. Leave it that way — you do <u>not</u> need to publish.</li><li>Scroll to <b>Test users</b> and click <b>+ Add users</b>. Type the <b>exact Gmail address you want to clean</b>, then click <b>Save</b>.</li><li>Left menu → <b>Data Access</b> → <b>Add or remove scopes</b>. In <b>Manually add scopes</b> paste <span class="mono" style="color:var(--cy)">https://mail.google.com/</span>, click <b>Add to table</b>, then <b>Update</b>, then <b>Save</b>.</li></ol>${SEE('your email listed under Test users, and the Gmail scope listed under “Restricted scopes” in Data Access.')}<div class="note w">If you skip this step, Google shows <b>“Access blocked: Inbox Zero has not completed the Google verification process”</b> when you sign in.</div>`],
+ ['Add yourself as a test user','In Google Cloud — don’t skip',()=>`<ol class="l"><li>Open ${A('https://console.cloud.google.com/auth/audience','Audience')} (or click <b>Audience</b> in the left menu).</li><li>Publishing status must say <b>Testing</b>. Leave it that way — you do <u>not</u> need to publish.</li><li>Scroll to <b>Test users</b> and click <b>+ Add users</b>. Type the <b>exact Gmail address you want to clean</b>, then click <b>Save</b>.</li><li>Left menu → <b>Data Access</b> → <b>Add or remove scopes</b>. In <b>Manually add scopes</b> paste these two lines (one per line):<div class="code" style="flex-direction:column;align-items:flex-start;margin:6px 0"><span>https://mail.google.com/</span><span>https://www.googleapis.com/auth/drive.metadata.readonly</span></div>then click <b>Add to table</b>, <b>Update</b>, and <b>Save</b>.</li></ol>${SEE('your email listed under Test users, and both scopes listed in Data Access.')}<div class="note w">If you skip this step, Google shows <b>“Access blocked: Inbox Zero has not completed the Google verification process”</b> when you sign in.</div>`],
  ['Create your Client ID','In Google Cloud',()=>{const o=myOrigin();return`<ol class="l"><li>Open ${A('https://console.cloud.google.com/auth/clients/create','Create OAuth client')} (or left menu → <b>Clients</b> → <b>Create client</b>).</li><li><b>Application type:</b> <b>Web application</b>. <b>Name:</b> anything, e.g. Inbox Zero Web.</li><li>Find <b>Authorized JavaScript origins</b>, click <b>+ Add URI</b>, and paste exactly this:</li></ol><div class="code"><span>${esc(o)}</span><button class="sbtn" onclick="navigator.clipboard.writeText('${esc(o)}').then(()=>toast('Copied!','success'),()=>toast('Select and copy it manually.','warning'))">Copy</button></div><div class="note w"><b>Rules:</b> no trailing slash, no path (nothing after the domain), exact spelling. Leave <b>Authorized redirect URIs</b> empty. Want to also run it on your computer? Add a second URI: <span class="mono">http://localhost:8000</span>.</div><ol class="l" start="4"><li>Click <b>Create</b>. A box appears with your <b>Client ID</b> — click the copy icon. It looks like <span class="mono">123456-abc.apps.googleusercontent.com</span>. (Ignore the client secret.)</li></ol>${SEE('your new client listed under Clients. If you closed the box, click the client’s name to see the Client ID again.')}<div class="note i">Google can take 5 minutes (rarely longer) to apply a new origin.</div>`}],
- ['Paste your Client ID &amp; sign in','Final step',()=>`<label class="mono" style="font-size:11px;letter-spacing:.12em;color:var(--mu)">GOOGLE OAUTH CLIENT ID</label><input id="cid" class="field mono" style="font-size:12px;width:100%" placeholder="123456789-abc123.apps.googleusercontent.com" value="${esc(store.get(KEY)||DEFAULT_CLIENT_ID)}" onkeydown="if(event.key==='Enter')authorize()"><p>Click <b>Authorize</b>. A Google popup opens:</p><ol class="l"><li>Pick your Gmail account.</li><li>If it says <i>“Google hasn't verified this app”</i>, that's normal for your own private app: click <b>Continue</b> (or <b>Advanced → Go to Inbox Zero (unsafe)</b>).</li><li><b>Tick the box</b> to allow Gmail access, then click <b>Continue</b>.</li></ol>${SEE('this page switch to “Connected” with your email in the top bar, and a scan start automatically.')}<div class="note w">Full Gmail access is requested because permanently emptying Trash requires it. Your access token lives only in this tab and goes only to Google. It lasts about an hour; just reconnect after that.</div><div class="note e"><b>Troubleshooting</b><br>• <span class="mono">Error 400: origin_mismatch</span> → the origin in Google doesn't exactly match this page's address (step 6). Fix it, wait a few minutes.<br>• “Access blocked” / <span class="mono">access_denied</span> → add your Gmail as a Test user (step 5).<br>• “Gmail API has not been used…” → enable it (step 3).<br>• Popup never appears → allow popups for this site and retry.<br>• Wrong Google account → use the same one you added as a test user.</div>`]];
+ ['Paste your Client ID &amp; sign in','Final step',()=>`<label class="mono" style="font-size:11px;letter-spacing:.12em;color:var(--mu)">GOOGLE OAUTH CLIENT ID</label><input id="cid" class="field mono" style="font-size:12px;width:100%" placeholder="123456789-abc123.apps.googleusercontent.com" value="${esc(store.get(KEY)||DEFAULT_CLIENT_ID)}" onkeydown="if(event.key==='Enter')authorize()"><p>Click <b>Authorize</b>. A Google popup opens:</p><ol class="l"><li>Pick your Gmail account.</li><li>If it says <i>“Google hasn't verified this app”</i>, that's normal for your own private app: click <b>Continue</b> (or <b>Advanced → Go to Inbox Zero (unsafe)</b>).</li><li><b>Tick every permission box</b> (Gmail and Drive storage), then click <b>Continue</b>.</li></ol>${SEE('this page switch to “Connected” with your email in the top bar, and a scan start automatically.')}<div class="note w">Full Gmail access is requested because permanently emptying Trash requires it. Your access token lives only in this tab and goes only to Google. It lasts about an hour; just reconnect after that.</div><div class="note e"><b>Troubleshooting</b><br>• <span class="mono">Error 400: origin_mismatch</span> → the origin in Google doesn't exactly match this page's address (step 6). Fix it, wait a few minutes.<br>• “Access blocked” / <span class="mono">access_denied</span> → add your Gmail as a Test user (step 5).<br>• “…API has not been used…” → enable the Gmail and Drive APIs (step 3).<br>• Popup never appears → allow popups for this site and retry.<br>• Wrong Google account → use the same one you added as a test user.</div>`]];
 function openWizard(i=0){S.wStep=Math.max(0,Math.min(WZ.length-1,i));const w=WZ[S.wStep],last=S.wStep===WZ.length-1;
   modal(`<div class="mh"><div><h3>Connect Gmail · ${S.wStep+1} / ${WZ.length}</h3><p>${w[0].replace('&amp;','&')} — ${w[1]}</p></div><button class="x" onclick="closeModal()">✕</button></div><div class="steps">${WZ.map((_,k)=>`<i class="${k<=S.wStep?'d':''}"></i>`).join('')}</div><div class="mb"><h4>${w[0]}</h4>${w[2]()}</div><div class="mf"><button class="ghost" onclick="${S.wStep?'openWizard(S.wStep-1)':'closeModal()'}">${S.wStep?'← Back':'Stay in demo'}</button>${last?'<button class="go" style="width:auto;padding:11px 20px" onclick="authorize()">Authorize with Google →</button>':'<button class="go" style="width:auto;padding:11px 20px" onclick="openWizard(S.wStep+1)">Next →</button>'}</div>`)}
 function authorize(){const id=($('cid')||{}).value?.trim()||'';
@@ -375,18 +402,19 @@ function authorize(){const id=($('cid')||{}).value?.trim()||'';
   if(!originOk()){openWizard(0);return toast('This page needs an https:// address (like GitHub Pages) or http://localhost — see the first step.','warning')}
   if(!(window.google&&google.accounts&&google.accounts.oauth2))return toast('Google sign-in library didn’t load. Check your connection or ad-blocker and retry.','error');
   store.set(KEY,id);
-  const tc=google.accounts.oauth2.initTokenClient({client_id:id,scope:SCOPE,callback:async r=>{
+  const tc=google.accounts.oauth2.initTokenClient({client_id:id,scope:SCOPE+' '+DRIVE,callback:async r=>{
       if(r.error)return toast('Google sign-in failed: '+(r.error_description||r.error),'error');
-      if(!google.accounts.oauth2.hasGrantedAllScopes(r,SCOPE))return toast('Gmail access wasn’t granted. Tick the permission box and try again.','warning');
-      S.token=r.access_token;closeModal();await goLive()},
+      if(!google.accounts.oauth2.hasGrantedAnyScope(r,SCOPE))return toast('Gmail access wasn’t granted. Tick the permission box(es) and try again.','warning');
+      S.hasDrive=google.accounts.oauth2.hasGrantedAnyScope(r,DRIVE);S.token=r.access_token;closeModal();await goLive()},
     error_callback:e=>toast(e.type==='popup_closed'?'Sign-in window was closed.':'Sign-in problem: '+(e.message||e.type),'warning')});
   tc.requestAccessToken({prompt:'consent'})}
 async function goLive(){S.mode='live';S.msgs=[];S.sel.clear();
   try{const p=await gf(API+'/profile');S.email=p.emailAddress||'Gmail';S.total=p.messagesTotal||0}catch(e){S.email='Gmail';toast(e.message,'error')}
+  await refreshQuota();
   paintMode();toast(`Connected to ${S.email}. Pick a preset to start.`,'success');preset('promotions_all')}
 
 /* ---------- circuit header ---------- */
-(function(){const cv=$('cv'),x=cv.getContext('2d'),still=matchMedia('(prefers-reduced-motion:reduce)').matches;let W,H,T=[],N=[],P=[];
+(function(){const cv=$('cv'),x=cv.getContext('2d'),still=false;let W,H,T=[],N=[],P=[];
   function build(){const r=cv.parentElement.getBoundingClientRect(),d=Math.min(devicePixelRatio||1,2);W=r.width;H=r.height;cv.width=W*d;cv.height=H*d;x.setTransform(d,0,0,d,0,0);T=[];N=[];P=[];const g=44,c=Math.ceil(W/g)+2,rw=Math.ceil(H/g)+2;
     for(let i=0;i<Math.max(24,W/28|0);i++){let a=Math.floor(Math.random()*c)*g,b=Math.floor(Math.random()*rw)*g;const pts=[{x:a,y:b}];N.push({x:a,y:b,r:Math.random()>.6?2.4:1.6});
       for(let s=0,n=3+Math.floor(Math.random()*4);s<n;s++){const k=Math.floor(Math.random()*8),l=(1+Math.floor(Math.random()*2))*g;a=Math.max(-g,Math.min(W+g,a+[1,1,0,-1,-1,-1,0,1][k]*l));b=Math.max(-10,Math.min(H+10,b+[0,1,1,1,0,-1,-1,-1][k]*l));pts.push({x:a,y:b});if(s===n-1||Math.random()>.55)N.push({x:a,y:b,r:1.7})}

@@ -180,8 +180,8 @@ footer{text-align:center;font-size:10px;letter-spacing:.2em;text-transform:upper
 
   <section class="card">
     <div class="sh"><div class="row" style="flex-wrap:nowrap"><span class="badge">03</span><h2>Top senders</h2></div><span id="sCount" class="mono" style="font-size:12px;color:var(--cy)">0 SENDERS</span></div>
-    <p style="margin:-6px 0 12px;font-size:12px;color:var(--mu)">Finds who sends you the most mail within the current search. “Trash all” / “Delete forever” clears <b>every email from that sender</b> in your whole mailbox, not just the ones sampled.</p>
-    <div class="row" style="margin-bottom:12px"><select id="sn" class="field"><option value="1000">SAMPLE 1,000 (~40s)</option><option value="3000" selected>SAMPLE 3,000 (~2 min)</option><option value="8000">SAMPLE 8,000 (~5 min)</option></select><button id="sBtn" class="dark" style="width:auto;padding:10px 18px" onclick="findSenders()">Find top senders</button><button class="sbtn" onclick="S.sid++;$('sBtn').disabled=false">Stop</button></div>
+    <p style="margin:-6px 0 12px;font-size:12px;color:var(--mu)">Ranks senders from most emails to least. Counts for the top 30 are checked exactly. “Trash all” / “Delete forever” clears <b>every email from that sender</b> in your whole mailbox, not just the ones sampled.</p>
+    <div class="row" style="margin-bottom:12px"><select id="sn" class="field"><option value="1000">SAMPLE 1,000 (~40s)</option><option value="1500" selected>SAMPLE 1,500 (~1 min)</option><option value="3000">SAMPLE 3,000 (~2 min)</option></select><button id="sBtn" class="dark" style="width:auto;padding:10px 18px" onclick="findSenders()">Find top senders</button><button class="sbtn" onclick="S.sid++;$('sBtn').disabled=false">Stop</button><span id="sStat" class="mono" style="font-size:11px;color:var(--cy)"></span></div>
     <div id="sg" class="sg"></div>
   </section>
 
@@ -210,7 +210,7 @@ const $=id=>document.getElementById(id);
 const API='https://gmail.googleapis.com/gmail/v1/users/me',SCOPE='https://mail.google.com/',DRIVE='https://www.googleapis.com/auth/drive.metadata.readonly',KEY='izx_client_id';
 const DEFAULT_CLIENT_ID=''; // optional: paste your Client ID here
 const GB=1073741824,MB=1048576,QUOTA=15*GB,BASE=4.2*GB;
-const S={sample:[],count:0,trashCount:0,job:null,senders:new Map(),sid:0,quota:null,quotaErr:'',hasDrive:false,scanning:false,mode:'demo',tab:'scanner',token:null,email:'',total:0,tc:null,inbox:[],trash:{demo:[],live:[]},log:{demo:[],live:[]},freed:{demo:0,live:0},msgs:[],sel:new Set(),more:false,scanId:0,busy:false,wStep:0};
+const S={gone:new Set(),ids:[],idsQ:'',idsDone:false,counting:false,sample:[],count:0,trashCount:0,job:null,senders:new Map(),sid:0,quota:null,quotaErr:'',hasDrive:false,scanning:false,mode:'demo',tab:'scanner',token:null,email:'',total:0,tc:null,inbox:[],trash:{demo:[],live:[]},log:{demo:[],live:[]},freed:{demo:0,live:0},msgs:[],sel:new Set(),more:false,scanId:0,busy:false,wStep:0};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=b=>b>=GB?(b/GB).toFixed(2)+' GB':b>=MB?(b/MB).toFixed(1)+' MB':Math.max(0,Math.round(b/1024))+' KB';
 const store={get:k=>{try{return localStorage.getItem(k)||''}catch{return''}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
@@ -290,44 +290,52 @@ const qstat=pct=>pct>=95?['crit','CRITICAL: '+pct+'% FULL']:pct>=80?['warn','WAR
 const enc=encodeURIComponent,EXC=' -in:sent -in:drafts',CL={promotions:'PROMO',attachments:'FILE',updates:'UPDATE',other:'MAIL'};
 const META=(id,f)=>`${API}/messages/${id}?format=metadata&metadataHeaders=From${f?'':'&metadataHeaders=Subject&metadataHeaders=Date'}`;
 const status=t=>{$('pill').textContent=t;if(S.job)$('jobT').textContent=t};
-const eta=n=>n?`About ${Math.max(1,Math.round(n/500*1.3/60))} min · keep this tab open`:'';
+const eta=n=>n?`Roughly ${Math.max(1,Math.round(n/1000/60*1.6))} min · keep this tab open`:'';
 const chunk=(a,n)=>{const o=[];for(let i=0;i<a.length;i+=n)o.push(a.slice(i,i+n));return o};
-const modify=async(ids,add,rem)=>{for(const c of chunk(ids,1000)){await gf(API+'/messages/batchModify',{method:'POST',body:JSON.stringify({ids:c,addLabelIds:add,removeLabelIds:rem})});await sleep(250)}};
+const mod1=(ids,add,rem)=>gf(API+'/messages/batchModify',{method:'POST',body:JSON.stringify({ids,addLabelIds:add,removeLabelIds:rem})});
+const del1=ids=>gf(API+'/messages/batchDelete',{method:'POST',body:JSON.stringify({ids})});
+async function listAll(params,onP,stop){const ids=[];let tok='';do{const r=await gf(`${API}/messages?maxResults=500&${params}${tok?'&pageToken='+tok:''}`);for(const x of r.messages||[])ids.push(x.id);tok=r.nextPageToken||'';onP&&onP(ids.length);if(stop&&stop())break}while(tok);return ids}
+async function runIds(ids,fn,l){const ch=chunk(ids,1000),ok=[];let i=0,err='';
+  const w=async()=>{while(i<ch.length&&!S.job.stop&&!err){const c=ch[i++];try{await fn(c);ok.push(...c);prog(ok.length,ids.length,l)}catch(e){err=e.message}}};
+  await Promise.all([w(),w(),w(),w()]);return{ok,err}}
 function showJob(on,t){$('job').classList.toggle('hidden',!on);if(on){$('jobT').textContent=t||'WORKING…';$('jobB').style.width='0%'}renderRes()}
-function prog(d,t,l){$('jobT').textContent=`${l||'WORKING'} ${d.toLocaleString()} / ~${t.toLocaleString()}`;$('jobB').style.width=Math.min(100,Math.round(d/Math.max(1,t)*100))+'%'}
+function prog(d,t,l){$('jobT').textContent=`${l||'WORKING'} ${d.toLocaleString()} / ${t.toLocaleString()}`;$('jobB').style.width=Math.min(100,Math.round(d/Math.max(1,t)*100))+'%'}
 async function scan(){
-  const q=$('q').value.trim(),id=++S.scanId;S.sample=[];S.count=0;
-  if(S.mode==='demo'){const l=filterDemo(S.inbox,q);S.count=l.length;S.sample=[...l].sort((a,b)=>b.size-a.size).slice(0,25);status('MATCHED: '+l.length);return refresh()}
+  const q=$('q').value.trim(),id=++S.scanId;S.sample=[];S.count=0;S.ids=[];S.idsQ='';S.idsDone=false;S.counting=false;
+  if(S.mode==='demo'){const l=filterDemo(S.inbox,q);S.count=l.length;S.sample=[...l].sort((a,b)=>b.size-a.size).slice(0,25);status(l.length+' MATCHES');return refresh()}
   if(!S.token){refresh();toast('Connect your Gmail first.','warning');return openWizard(0)}
-  $('scanBtn').disabled=true;status('COUNTING…');refresh();
-  try{const r=await gf(`${API}/messages?maxResults=25&q=${enc(q+EXC)}`);if(id!==S.scanId)return;
-    S.count=r.resultSizeEstimate||0;refresh();status('LOADING PREVIEW…');
-    const d=await Promise.all((r.messages||[]).map(x=>gf(META(x.id))));if(id!==S.scanId)return;
-    S.sample=d.map(norm);status(`≈ ${S.count.toLocaleString()} MATCHES`);refresh()
-  }catch(e){if(id===S.scanId){status('SCAN ERROR');toast(e.message,'error')}}
+  $('scanBtn').disabled=true;S.counting=true;status('COUNTING…');refresh();
+  try{const ids=[];let tok='',first=true;
+    do{const r=await gf(`${API}/messages?maxResults=500&q=${enc(q+EXC)}${tok?'&pageToken='+tok:''}`);if(id!==S.scanId)return;
+      const refs=r.messages||[];for(const x of refs)ids.push(x.id);tok=r.nextPageToken||'';S.count=ids.length;
+      if(first){first=false;Promise.all(refs.slice(0,25).map(x=>gf(META(x.id)))).then(d=>{if(id===S.scanId){S.sample=d.map(norm);renderRes()}}).catch(()=>{})}
+      status(`COUNTING… ${ids.length.toLocaleString()}`);renderRes()}while(tok);
+    S.ids=ids;S.idsQ=q;S.idsDone=true;S.counting=false;S.count=ids.length;status(ids.length.toLocaleString()+' MATCHES');refresh()
+  }catch(e){if(id===S.scanId){S.counting=false;status('SCAN ERROR');toast(e.message,'error');renderRes()}}
   finally{if(id===S.scanId)$('scanBtn').disabled=false}}
 
 /* ---------- rendering ---------- */
 function refresh(){renderRes();renderSenders();renderDash();renderLog()}
-function renderRes(){const n=S.count;$('resN').textContent=(S.mode==='live'&&n?'≈ ':'')+n.toLocaleString()+' emails';$('resS').textContent=eta(n);$('trashBtn').disabled=$('delBtn').disabled=!n||!!S.job;
-  $('tb').innerHTML=S.sample.length?S.sample.map(m=>`<tr style="cursor:default"><td class="cl"><b>${esc(m.name)}</b>${m.star?' <span style="color:var(--lime)">★</span>':''}<div class="sub cl">${esc(m.subject)}</div></td><td class="hide-s"><span class="cat c-${m.cat}">${CL[m.cat]}</span></td><td class="hide-s mono" style="font-size:11px;color:var(--dim);white-space:nowrap">${m.date}</td><td style="text-align:right"><span class="sz mono">${fmt(m.size)}</span></td></tr>`).join(''):`<tr><td colspan="4" class="mono" style="text-align:center;padding:30px;color:var(--dim)">${S.mode==='live'&&!S.token?'CONNECT GMAIL TO SCAN':n?'LOADING PREVIEW…':'NO EMAILS MATCH THIS SEARCH'}</td></tr>`}
+function renderRes(){const n=S.count;$('resN').textContent=n.toLocaleString()+(S.counting?'+ …':' emails');$('resS').textContent=S.counting?'Still counting every match — you can act now, or wait for the exact total.':eta(n);$('trashBtn').disabled=$('delBtn').disabled=!n||!!S.job;
+  $('tb').innerHTML=S.sample.length?S.sample.map(m=>`<tr style="cursor:default"><td class="cl"><b>${esc(m.name)}</b>${m.star?' <span style="color:var(--lime)">★</span>':''}<div class="sub cl">${esc(m.subject)}</div></td><td class="hide-s"><span class="cat c-${m.cat}">${CL[m.cat]}</span></td><td class="hide-s mono" style="font-size:11px;color:var(--dim);white-space:nowrap">${m.date}</td><td style="text-align:right"><span class="sz mono">${fmt(m.size)}</span></td></tr>`).join(''):`<tr><td colspan="4" class="mono" style="text-align:center;padding:30px;color:var(--dim)">${S.mode==='live'&&!S.token?'CONNECT GMAIL TO SCAN':n?'LOADING PREVIEW…':S.counting?'SEARCHING…':'NO EMAILS MATCH THIS SEARCH'}</td></tr>`}
 const senderQ=e=>`from:${e}${$('prot').checked?' -is:starred':''}`;
-function addSender(m){const k=m.email.toLowerCase();if(!S.senders.has(k))S.senders.set(k,{name:m.name,email:m.email,n:0,b:0,tot:0});const e=S.senders.get(k);e.n++;e.b+=m.size}
+function addSender(m){const k=m.email.toLowerCase();if(S.gone.has(k))return;if(!S.senders.has(k))S.senders.set(k,{name:m.name,email:m.email,n:0,tot:0,exact:false,ids:null});S.senders.get(k).n++}
 async function findSenders(){
-  const q=$('q').value.trim(),N=+$('sn').value,id=++S.sid;S.senders=new Map();$('sBtn').disabled=true;
-  if(S.mode==='demo'){for(const m of filterDemo(S.inbox,q))addSender(m);S.senders.forEach(e=>e.tot=e.n);renderSenders();$('sBtn').disabled=false;return}
+  const q=$('q').value.trim(),id=++S.sid,N0=+$('sn').value,stop=()=>id!==S.sid,st=t=>$('sStat').textContent=t;S.senders=new Map();S.gone=new Set();$('sBtn').disabled=true;renderSenders();
+  if(S.mode==='demo'){for(const m of filterDemo(S.inbox,q))addSender(m);S.senders.forEach(e=>{e.tot=e.n;e.exact=true});renderSenders();$('sBtn').disabled=false;return st('')}
   if(!S.token){$('sBtn').disabled=false;return toast('Connect your Gmail first.','warning')}
-  try{let tok='',got=0;
-    while(got<N&&id===S.sid){
-      const r=await gf(`${API}/messages?maxResults=500&q=${enc(q+EXC)}${tok?'&pageToken='+tok:''}`);const refs=(r.messages||[]).slice(0,N-got);tok=r.nextPageToken;
-      for(let i=0;i<refs.length&&id===S.sid;i+=20){const d=await Promise.all(refs.slice(i,i+20).map(x=>gf(META(x.id,1))));d.forEach(x=>addSender(norm(x)));got+=d.length;status(`SAMPLING SENDERS ${got.toLocaleString()}/${N.toLocaleString()}`);renderSenders();await sleep(800)}
-      if(!tok||!refs.length)break}
-    if(id===S.sid){status('COUNTING TOP SENDERS…');for(const e of [...S.senders.values()].sort((a,b)=>b.n-a.n).slice(0,20)){if(id!==S.sid)break;e.tot=Math.max(e.n,(await gf(`${API}/messages?maxResults=1&q=${enc(senderQ(e.email)+EXC)}`)).resultSizeEstimate||0);renderSenders()}status('SENDERS READY')}
-  }catch(e){toast(e.message,'error')}finally{$('sBtn').disabled=false}}
-function renderSenders(){const g=[...S.senders.values()].sort((a,b)=>(b.tot||b.n)-(a.tot||a.n)).slice(0,40),L=S.mode==='live';$('sCount').textContent=S.senders.size+' SENDERS';const mx=g[0]?(g[0].tot||g[0].n)||1:1;
-  $('sg').innerHTML=g.length?g.map(s=>{const t=s.tot||s.n;return`<div class="sc"><div class="row sb" style="flex-wrap:nowrap;align-items:flex-start"><div style="min-width:0"><div class="cl" style="font-weight:600;font-size:13px;max-width:170px">${esc(s.name)}</div><div class="mono cl" style="font-size:10px;color:var(--dim);max-width:170px">${esc(s.email)}</div></div><div class="mono" style="text-align:right"><b style="color:var(--lime);font-size:13px">${L&&s.tot?'≈ ':''}${t.toLocaleString()}</b><div style="font-size:10px;color:var(--mu)">EMAILS${L&&!s.tot?'+':''}</div></div></div><div class="t"><i style="width:${Math.max(6,Math.round(t/mx*100))}%"></i></div><div class="row" style="flex-wrap:nowrap"><button class="sbtn" style="flex:1;color:#FDA4AF;border-color:rgba(244,63,94,.35)" data-e="${esc(s.email)}">Trash all</button><button class="sbtn" style="flex:1;color:#fff;background:#9F1239;border-color:#E11D48" data-e="${esc(s.email)}" data-p="1">Delete forever</button></div></div>`}).join(''):'<div class="empty">CLICK “FIND TOP SENDERS” TO RANK WHO FILLS YOUR INBOX</div>'}
+  try{const ids=S.idsDone&&S.idsQ===q?S.ids:await listAll(`q=${enc(q+EXC)}`,n=>st(`INDEXING YOUR MAILBOX… ${n.toLocaleString()} EMAILS`),stop);if(stop())return;
+    const T=ids.length,N=Math.min(N0,T),pool=ids.slice();for(let i=0;i<N;i++){const j=i+Math.floor(Math.random()*(T-i));[pool[i],pool[j]]=[pool[j],pool[i]]}
+    let got=0;
+    for(let i=0;i<N&&!stop();i+=25){const d=await Promise.all(pool.slice(i,i+25).map(x=>gf(META(x,1))));d.forEach(x=>addSender(norm(x)));got+=d.length;S.senders.forEach(e=>{if(!e.exact)e.tot=Math.round(e.n/got*T)});st(`SAMPLING ${got.toLocaleString()}/${N.toLocaleString()} OF ${T.toLocaleString()} EMAILS`);renderSenders();await sleep(1000)}
+    if(stop())return;const top=[...S.senders.values()].sort((a,b)=>b.n-a.n).slice(0,30);let k=0;
+    for(const e of top){if(stop())break;if(S.gone.has(e.email.toLowerCase()))continue;st(`CHECKING EXACT COUNTS ${++k}/${top.length}…`);e.ids=await listAll(`q=${enc(senderQ(e.email)+EXC)}`,null,stop);if(stop())break;if(S.gone.has(e.email.toLowerCase()))continue;e.tot=e.ids.length;e.exact=true;renderSenders()}
+    st(stop()?'':'DONE — SORTED BY MOST EMAILS')
+  }catch(e){toast(e.message,'error')}finally{if(id===S.sid)$('sBtn').disabled=false}}
+function renderSenders(){const L=S.mode==='live',g=[...S.senders.values()].sort((a,b)=>b.tot-a.tot).slice(0,30);$('sCount').textContent=S.senders.size+' SENDERS';const mx=g[0]?g[0].tot||1:1;
+  $('sg').innerHTML=g.length?g.map((s,i)=>`<div class="sc"><div class="row sb" style="flex-wrap:nowrap;align-items:flex-start"><div style="min-width:0"><div class="cl" style="font-weight:600;font-size:13px;max-width:170px"><span class="mono" style="color:var(--dim)">#${i+1}</span> ${esc(s.name)}</div><div class="mono cl" style="font-size:10px;color:var(--dim);max-width:190px">${esc(s.email)}</div></div><div class="mono" style="text-align:right"><b style="color:var(--lime);font-size:15px">${L&&!s.exact?'≈ ':''}${s.tot.toLocaleString()}</b><div style="font-size:10px;color:var(--mu)">${s.exact?'EXACT':'ESTIMATE'}</div></div></div><div class="t"><i style="width:${Math.max(4,Math.round(s.tot/mx*100))}%"></i></div><div class="row" style="flex-wrap:nowrap"><button class="sbtn" style="flex:1;color:#FDA4AF;border-color:rgba(244,63,94,.35)" data-e="${esc(s.email)}">Trash all</button><button class="sbtn" style="flex:1;color:#fff;background:#9F1239;border-color:#E11D48" data-e="${esc(s.email)}" data-p="1">Delete forever</button></div></div>`).join(''):'<div class="empty">CLICK “FIND TOP SENDERS” TO RANK WHO FILLS YOUR INBOX</div>'}
 $('sg').addEventListener('click',e=>{const b=e.target.closest('button[data-e]');if(!b)return;const s=S.senders.get(b.dataset.e.toLowerCase());if(!s)return toast('Run “Find top senders” again.','warning');
-  askBulk(senderQ(s.email),`every email from ${esc(s.name)} (${esc(s.email)})`,s.tot||s.n,!!b.dataset.p)});
+  askBulk(senderQ(s.email),`every email from ${esc(s.name)} (${esc(s.email)})`,s.tot,!!b.dataset.p,s.exact?s.ids:null,s.email.toLowerCase())});
 
 function renderDash(){const live=S.mode==='live';let p=0,a=0,u=0,tb=0;const cnt=live?S.trashCount:TR().length;
   if(!live){for(const m of S.inbox){if(m.cat==='promotions')p+=m.size;else if(m.cat==='attachments')a+=m.size;else u+=m.size}for(const m of TR())tb+=m.size}
@@ -348,39 +356,38 @@ function renderLog(){const L=LG();$('logN').textContent=L.length+' BATCHES';
 $('log').addEventListener('click',e=>{const b=e.target.closest('[data-u]');if(b)undo(b.dataset.u)});
 
 /* ---------- bulk trash / undo / purge ---------- */
-function askBulk(q,label,count,perm){
+function askBulk(q,label,count,perm,ids,key){
   if(S.job)return toast('A cleanup is already running.','warning');if(!count)return toast('Nothing matches.','warning');
-  const c=(S.mode==='live'?'about ':'')+count.toLocaleString();
-  confirmBox(perm?`Permanently delete ${c} emails?`:`Move ${c} emails to Trash?`,`<b>${label}</b><br>${perm?'These are deleted <b>forever</b> and can’t be recovered.':'You can undo this from the log at the bottom until you empty Trash.'}${/-is:starred/.test(q)?' Starred emails are kept.':''}<br><span style="color:var(--mu)">${eta(count)}</span>`,perm?'Delete forever':'Move to Trash',()=>bulk(q,label,perm),true,perm?'DELETE':'')}
-async function bulk(q,label,perm){
-  S.job={stop:false};showJob(true,'STARTING…');let done=0,est=0,stall=0,err='';const seen=new Set(),all=[];let objs=[];
+  const c=count.toLocaleString();
+  confirmBox(perm?`Permanently delete ${c} emails?`:`Move ${c} emails to Trash?`,`<b>${label}</b><br>${perm?'These are deleted <b>forever</b> and can’t be recovered.':'You can undo this from the log at the bottom until you empty Trash.'}${/-is:starred/.test(q)?' Starred emails are kept.':''}<br><span style="color:var(--mu)">${eta(count)}</span>`,perm?'Delete forever':'Move to Trash',()=>bulk(q,label,perm,ids,key),true,perm?'DELETE':'')}
+async function bulk(q,label,perm,ids0,key){
+  S.job={stop:false};showJob(true,'STARTING…');let done=0,err='',ok=[],objs=[],ids=ids0||(S.idsDone&&S.idsQ===q?S.ids:null);
   try{
-    if(S.mode==='demo'){objs=filterDemo(S.inbox,q);est=objs.length;const set=new Set(objs.map(m=>m.id));await sleep(600);S.inbox=S.inbox.filter(m=>!set.has(m.id));objs.forEach(m=>all.push(m.id));done=objs.length;if(perm)S.freed.demo+=objs.reduce((t,m)=>t+m.size,0);else S.trash.demo.push(...objs);prog(done,est)}
-    else while(!S.job.stop){
-      const r=await gf(`${API}/messages?maxResults=500&q=${enc(q+EXC)}`);if(!est)est=r.resultSizeEstimate||0;const refs=r.messages||[],ids=refs.map(x=>x.id).filter(i=>!seen.has(i));
-      if(!ids.length){if(refs.length&&++stall<4){await sleep(1500);continue}break}
-      stall=0;ids.forEach(i=>seen.add(i));
-      if(perm)await gf(API+'/messages/batchDelete',{method:'POST',body:JSON.stringify({ids})});else await modify(ids,['TRASH'],['INBOX']);
-      if(!perm)all.push(...ids);done+=ids.length;prog(done,Math.max(est,done),perm?'DELETING':'TRASHING');await sleep(250)}
-  }catch(e){err=e.message}
+    if(S.mode==='demo'){objs=filterDemo(S.inbox,q);const set=new Set(objs.map(m=>m.id));await sleep(600);S.inbox=S.inbox.filter(m=>!set.has(m.id));ok=[...set];if(perm)S.freed.demo+=objs.reduce((t,m)=>t+m.size,0);else S.trash.demo.push(...objs);prog(ok.length,ok.length)}
+    else{if(!ids)ids=await listAll(`q=${enc(q+EXC)}`,n=>status(`FINDING EMAILS… ${n.toLocaleString()}`),()=>S.job.stop);
+      if(ids.length&&!S.job.stop){const r=await runIds(ids,perm?del1:c=>mod1(c,['TRASH'],['INBOX']),perm?'DELETING':'TRASHING');ok=r.ok;err=r.err}}
+    done=ok.length}catch(e){err=e.message}
   const stopped=S.job&&S.job.stop;S.job=null;showJob(false);
-  if(done){LG().unshift({id:'b'+Date.now(),time:new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}),count:done,label,ids:all,objs,state:perm?'deleted':'trashed'});if(S.mode==='live')S.freed.live+=done}
+  if(done){LG().unshift({id:'b'+Date.now(),time:new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}),count:done,label,ids:ok,objs,state:perm?'deleted':'trashed'});if(S.mode==='live')S.freed.live+=done}
   toast(`${perm?'Deleted':'Moved to Trash:'} ${done.toLocaleString()} emails${err?' — stopped: '+err:stopped?' — stopped by you':''}.${(err||stopped)?' Run it again to continue where it left off.':!perm&&S.mode==='live'?' Scroll down to empty Trash and free the space.':''}`,err?'warning':'success');
-  await scan();if(S.mode==='live'){await refreshTrash();if(perm)refreshQuota()}else refresh()}
+  if(key&&!err&&!stopped){S.senders.delete(key);S.gone.add(key)}
+  if(S.mode==='demo'){await scan();return refresh()}
+  const set=new Set(ok);S.ids=S.ids.filter(i=>!set.has(i));if(S.idsDone)S.count=S.ids.length;S.sample=S.sample.filter(m=>!set.has(m.id));
+  S.senders.forEach((e,k)=>{if(e.ids){e.ids=e.ids.filter(i=>!set.has(i));e.tot=e.ids.length;if(!e.tot)S.senders.delete(k)}});
+  refresh();await refreshTrash();if(perm)refreshQuota()}
 async function refreshTrash(){if(S.mode!=='live'||!S.token)return;try{S.trashCount=(await gf(API+'/labels/TRASH')).messagesTotal||0}catch{}renderDash()}
 async function undo(id){const b=LG().find(x=>x.id===id);if(!b||b.state!=='trashed'||S.job)return;
   try{if(S.mode==='demo'){const set=new Set(b.ids);S.trash.demo=TR().filter(m=>!set.has(m.id));S.inbox.push(...b.objs)}
-    else{S.job={stop:false};showJob(true,'RESTORING…');let d=0;for(const c of chunk(b.ids,1000)){if(S.job.stop)break;await modify(c,['INBOX'],['TRASH']);d+=c.length;prog(d,b.ids.length,'RESTORING')}}
+    else{S.job={stop:false};showJob(true,'RESTORING…');const r=await runIds(b.ids,c=>mod1(c,['INBOX'],['TRASH']),'RESTORING');if(r.err)toast(r.err,'warning')}
     b.state='undone';toast(`Restored ${b.count.toLocaleString()} emails to Inbox.`,'info')}
   catch(e){toast(e.message,'error')}
-  S.job=null;showJob(false);await scan();refreshTrash()}
+  S.job=null;showJob(false);if(S.mode==='live')S.idsDone=false;await scan();refreshTrash()}
 function askEmpty(){const n=S.mode==='live'?S.trashCount:TR().length;if(!n||S.job)return;
   confirmBox('Permanently empty Trash?',`This permanently deletes <b>all ${n.toLocaleString()} emails currently in your Trash</b> (including anything trashed before today) and frees the space. <b>This can’t be undone.</b><br><span style="color:var(--mu)">${eta(n)}</span>`,'Empty Trash forever',purge,true,'DELETE')}
-async function purge(){S.job={stop:false};showJob(true,'EMPTYING TRASH…');let done=0,stall=0,err='';const est=S.trashCount,seen=new Set();
+async function purge(){S.job={stop:false};showJob(true,'FINDING TRASH…');let done=0,err='';
   try{if(S.mode==='demo'){done=TR().length;S.freed.demo+=TR().reduce((t,m)=>t+m.size,0);S.trash.demo=[]}
-    else while(!S.job.stop){const r=await gf(`${API}/messages?maxResults=500&labelIds=TRASH&includeSpamTrash=true`),refs=r.messages||[],ids=refs.map(x=>x.id).filter(i=>!seen.has(i));
-      if(!ids.length){if(refs.length&&++stall<4){await sleep(1500);continue}break}
-      stall=0;ids.forEach(i=>seen.add(i));await gf(API+'/messages/batchDelete',{method:'POST',body:JSON.stringify({ids})});done+=ids.length;prog(done,Math.max(est,done),'DELETING');await sleep(250)}
+    else{const ids=await listAll('labelIds=TRASH&includeSpamTrash=true',n=>status(`FINDING TRASH… ${n.toLocaleString()}`),()=>S.job.stop);
+      if(ids.length&&!S.job.stop){const r=await runIds(ids,del1,'DELETING');done=r.ok.length;err=r.err}}
   }catch(e){err=e.message}
   S.job=null;showJob(false);LG().forEach(x=>{if(x.state==='trashed')x.state='purged'});
   toast(`Permanently deleted ${done.toLocaleString()} emails from Trash${err?' — stopped: '+err+'. Press again to continue.':'. Google may take a few minutes to update your usage.'}`,err?'warning':'success');
